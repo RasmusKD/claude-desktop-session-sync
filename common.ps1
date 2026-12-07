@@ -12,39 +12,64 @@ $SyncGroupHelperDir = Join-Path $SyncInstallDir 'group-sync'
 # Where the desktop app keeps everything it owns: claude-code-sessions,
 # claude_desktop_config.json and the Electron profile's Local Storage.
 #
-# It is not always %APPDATA%\Claude. The MSIX build turns on write
+# It is not always %APPDATA%\Claude. The 2.x MSIX build turns on write
 # virtualization and does not exempt Roaming, so on a machine where the app
 # never had a real %APPDATA%\Claude to write into, all of it lands under the
 # package's own mirror of Roaming instead and the real path never appears. A
 # machine that ran the unpackaged build first keeps the real path and the
 # mirror stays absent, and a machine that did both has both.
 #
-# So the roots are discovered, never assumed: every candidate that exists is
-# returned, LEAST recently written first. That order is the engine's convention,
-# not a presentation choice: it resolves a tie toward the last root, which is
-# the one a half-migrated machine is migrating INTO, and syncing into the root
-# the app is abandoning repopulates it forever.
+# The 3.x Store build moves all of it out of both, into the non-virtualized
+# %LOCALAPPDATA%\Claude-Data\claude_<publisher> (lowercase, unlike the package
+# family Claude_<publisher>), and leaves a .user-data-left.<name> file in every
+# root it left. A marked root is never live: syncing into it would repopulate a
+# folder the app no longer reads. Only the real Claude-Data counts, never a
+# package's LocalCache\Local mirror of it.
+#
+# So the roots are discovered, never assumed: every unmarked candidate that
+# exists is returned, LEAST recently written first, with Claude-Data roots after
+# the 2.x ones. That order is the engine's convention, not a presentation
+# choice: it resolves a tie toward the last root, which is the one a
+# half-migrated machine is migrating INTO, and syncing into the root the app is
+# abandoning repopulates it forever.
+function Test-ClaudeRootMoved([string]$Root) {
+    [bool](Get-ChildItem -LiteralPath $Root -File -Force -Filter '.user-data-left.*' -ErrorAction SilentlyContinue | Select-Object -First 1)
+}
+
 function Get-ClaudeDataRoots([string]$PackagesRoot = (Join-Path $env:LOCALAPPDATA 'Packages')) {
-    $candidates = @(Join-Path $env:APPDATA 'Claude')
-    $candidates += @(
+    $legacy = @(Join-Path $env:APPDATA 'Claude')
+    $legacy += @(
         Get-ChildItem -Path $PackagesRoot -Directory -Filter 'Claude_*' -ErrorAction SilentlyContinue |
             ForEach-Object { Join-Path $_.FullName 'LocalCache\Roaming\Claude' }
     )
-    @($candidates | Where-Object { Test-Path -LiteralPath $_ } |
-        Sort-Object { (Get-Item -LiteralPath $_).LastWriteTimeUtc })
+    $moved = @(
+        Get-ChildItem -LiteralPath (Join-Path $env:LOCALAPPDATA 'Claude-Data') -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^claude_' } | ForEach-Object { $_.FullName }
+    )
+    $byAge = { (Get-Item -LiteralPath $_).LastWriteTimeUtc }
+    $live = { (Test-Path -LiteralPath $_) -and -not (Test-ClaudeRootMoved $_) }
+    @(
+        @($legacy | Where-Object $live | Sort-Object $byAge) +
+        @($moved | Where-Object $live | Sort-Object $byAge)
+    )
 }
 
 # One path under the app's data root, e.g. 'claude_desktop_config.json'. The app
 # reads and writes exactly one of them, and a write into the stale copy is
 # silently discarded, so this takes the FRESHEST root that actually holds the
 # file: last in the list, hence the reverse walk. With no hit anywhere it
-# returns the real %APPDATA% path, so a caller creating the file creates it
-# where an unpackaged app would look for it.
+# returns the path in the newest Claude-Data root when there is one (where 3.x
+# reads it), else the real %APPDATA% path, so a caller creating the file
+# creates it where the app would look for it.
 function Resolve-ClaudeDataPath([string]$RelativePath, [string]$PackagesRoot = (Join-Path $env:LOCALAPPDATA 'Packages')) {
     $roots = @(Get-ClaudeDataRoots $PackagesRoot)
     for ($i = $roots.Count - 1; $i -ge 0; $i--) {
         $candidate = Join-Path $roots[$i] $RelativePath
         if (Test-Path -LiteralPath $candidate) { return $candidate }
+    }
+    $dataHome = Join-Path $env:LOCALAPPDATA 'Claude-Data'
+    if ($roots.Count -and $roots[-1].StartsWith($dataHome + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+        return Join-Path $roots[-1] $RelativePath
     }
     Join-Path (Join-Path $env:APPDATA 'Claude') $RelativePath
 }

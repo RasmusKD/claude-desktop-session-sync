@@ -52,7 +52,7 @@ param(
     [string]$AppStateOverride = '' # unsupported test hook: pretend the app is running or closed
 )
 $ErrorActionPreference = 'Continue'
-$ToolVersion = '0.8.0'
+$ToolVersion = '0.8.1'
 $ManifestMaxAgeDays = 7
 $StashRetentionDays = 30
 . "$PSScriptRoot\common.ps1"
@@ -123,7 +123,7 @@ function Get-NewestActivity($wsPath) {
 # somewhere this build did not look. Naming the places is the difference
 # between a user filing it and a user shrugging at it.
 if (@($roots).Count -eq 0) {
-    Log "warning: no session root found; looked under $(Join-Path $env:APPDATA 'Claude'), $packagesRoot\Claude_*\LocalCache\Roaming\Claude and $(Join-Path $env:LOCALAPPDATA 'Claude-3p')"
+    Log "warning: no session root found; looked under $(Join-Path $env:LOCALAPPDATA 'Claude-Data')\claude_*, $(Join-Path $env:APPDATA 'Claude'), $packagesRoot\Claude_*\LocalCache\Roaming\Claude and $(Join-Path $env:LOCALAPPDATA 'Claude-3p') (a root holding a .user-data-left.* marker was moved by the app and is skipped)"
 }
 
 # ── Discovery: one target workspace per device-id, one root at a time ────────

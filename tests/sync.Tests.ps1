@@ -553,6 +553,31 @@ Describe 'data-root discovery (packaged and unpackaged installs)' {
             try { & $Body } finally { $env:APPDATA = $prev }
         }
 
+        # The 3.x root and Claude-3p hang off %LOCALAPPDATA%, so a test of them
+        # moves that too (and APPDATA with it). Nothing reads the real tree.
+        function Use-FakeProfile([scriptblock]$Body) {
+            $prevRoaming = $env:APPDATA; $prevLocal = $env:LOCALAPPDATA
+            $home_ = Join-Path $TestDrive ("profile-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+            $env:APPDATA = Join-Path $home_ 'Roaming'; $env:LOCALAPPDATA = Join-Path $home_ 'Local'
+            New-Item -ItemType Directory -Force -Path $env:APPDATA, (Join-Path $env:LOCALAPPDATA 'Packages') | Out-Null
+            try { & $Body (Join-Path $env:LOCALAPPDATA 'Packages') } finally { $env:APPDATA = $prevRoaming; $env:LOCALAPPDATA = $prevLocal }
+        }
+
+        # The 3.x Store build: everything under Claude-Data\claude_<publisher>
+        # (lowercase, unlike the package family name).
+        function New-DataRoot($Name = 'claude_pzs8sxrjxfjjc') {
+            $d = Join-Path $env:LOCALAPPDATA "Claude-Data\$Name"
+            New-Item -ItemType Directory -Force -Path (Join-Path $d 'claude-code-sessions\devA\ws1'), (Join-Path $d 'Local Storage\leveldb') | Out-Null
+            Set-Content -Path (Join-Path $d 'claude_desktop_config.json') -Value '{}' -NoNewline
+            return $d
+        }
+
+        # What 3.x leaves in a root it moved out of.
+        function Set-MovedMarker($Root) {
+            New-Item -ItemType Directory -Force -Path $Root | Out-Null
+            Set-Content -Path (Join-Path $Root '.user-data-left.claude_pzs8sxrjxfjjc') -Value '' -NoNewline
+        }
+
         function New-PackagedRoot($Packages, $Package = 'Claude_pzs8sxrjxfjjc') {
             $d = Join-Path $Packages "$Package\LocalCache\Roaming\Claude"
             New-Item -ItemType Directory -Force -Path $d | Out-Null
@@ -626,6 +651,104 @@ Describe 'data-root discovery (packaged and unpackaged installs)' {
 
             Resolve-ClaudeDataPath 'claude_desktop_config.json' $packages |
                 Should -Be (Join-Path (Join-Path $env:APPDATA 'Claude') 'claude_desktop_config.json')
+        }
+    }
+
+    It '3.x layout: finds sessions, Local Storage and config under Claude-Data, not the marked old roots' {
+        Use-FakeProfile {
+            param($packages)
+            $data = New-DataRoot
+            Set-MovedMarker (Join-Path $env:APPDATA 'Claude')
+            Set-MovedMarker (Join-Path $packages 'Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude')
+
+            $roots = @(Get-ClaudeSessionRoots $packages)
+            $roots.Count | Should -Be 1
+            $roots[0] | Should -Be (Join-Path $data 'claude-code-sessions')
+            Resolve-ClaudeDataPath 'Local Storage\leveldb' $packages | Should -Be (Join-Path $data 'Local Storage\leveldb')
+            Resolve-ClaudeDataPath 'claude_desktop_config.json' $packages | Should -Be (Join-Path $data 'claude_desktop_config.json')
+            # A file the app has not written yet is created where 3.x reads it.
+            Resolve-ClaudeDataPath 'config.json' $packages | Should -Be (Join-Path $data 'config.json')
+        }
+    }
+
+    It '3.x layout: matches the publisher folder case-insensitively, and never counts a package mirror of Claude-Data' {
+        Use-FakeProfile {
+            param($packages)
+            $data = New-DataRoot 'Claude_PZS8SXRJXFJJC'
+            # What a virtualized process would see as a shadow of Claude-Data:
+            # it must neither be a root of its own nor double the real one.
+            $mirror = Join-Path $packages 'Claude_pzs8sxrjxfjjc\LocalCache\Local\Claude-Data\claude_pzs8sxrjxfjjc\claude-code-sessions\devA\ws1'
+            New-Item -ItemType Directory -Force -Path $mirror | Out-Null
+            # A folder of something else in Claude-Data is not the app's.
+            New-Item -ItemType Directory -Force -Path (Join-Path $env:LOCALAPPDATA 'Claude-Data\other_app\claude-code-sessions') | Out-Null
+
+            $roots = @(Get-ClaudeSessionRoots $packages)
+            $roots.Count | Should -Be 1
+            $roots[0] | Should -Be (Join-Path $data 'claude-code-sessions')
+        }
+    }
+
+    It '2.x layout: with no Claude-Data and no marker the package mirror stays the root' {
+        Use-FakeProfile {
+            param($packages)
+            $packaged = New-PackagedRoot $packages
+            New-Item -ItemType Directory -Force -Path (Join-Path $packaged 'claude-code-sessions\devA\ws1') | Out-Null
+            # An empty Claude-Data (the 3.x installer ran, the app has not moved yet) changes nothing.
+            New-Item -ItemType Directory -Force -Path (Join-Path $env:LOCALAPPDATA 'Claude-Data') | Out-Null
+
+            $roots = @(Get-ClaudeSessionRoots $packages)
+            $roots.Count | Should -Be 1
+            $roots[0] | Should -Be (Join-Path $packaged 'claude-code-sessions')
+        }
+    }
+
+    It 'mid-move: a marked root that still holds sessions is dropped for Claude-Data' {
+        Use-FakeProfile {
+            param($packages)
+            $packaged = New-PackagedRoot $packages
+            New-Item -ItemType Directory -Force -Path (Join-Path $packaged 'claude-code-sessions\devA\ws1'), (Join-Path $packaged 'Local Storage\leveldb') | Out-Null
+            Set-MovedMarker $packaged
+            $data = New-DataRoot
+            # Even when the abandoned root looks fresher, the marker wins.
+            [System.IO.Directory]::SetLastWriteTimeUtc($data, (Get-Date).ToUniversalTime().AddDays(-2))
+            [System.IO.Directory]::SetLastWriteTimeUtc($packaged, (Get-Date).ToUniversalTime())
+
+            $roots = @(Get-ClaudeSessionRoots $packages)
+            $roots.Count | Should -Be 1
+            $roots[0] | Should -Be (Join-Path $data 'claude-code-sessions')
+            Resolve-ClaudeDataPath 'Local Storage\leveldb' $packages | Should -Be (Join-Path $data 'Local Storage\leveldb')
+        }
+    }
+
+    It 'mid-move: a marked root never counts as live, even before Claude-Data has appeared' {
+        Use-FakeProfile {
+            param($packages)
+            $packaged = New-PackagedRoot $packages
+            New-Item -ItemType Directory -Force -Path (Join-Path $packaged 'claude-code-sessions\devA\ws1') | Out-Null
+            Set-MovedMarker $packaged
+
+            @(Get-ClaudeSessionRoots $packages).Count | Should -Be 0
+        }
+    }
+
+    It '3.x layout end to end: the engine syncs chats and scheduled tasks inside Claude-Data' {
+        Use-FakeProfile {
+            param($packages)
+            $data = New-DataRoot
+            Set-MovedMarker (Join-Path $packages 'Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude')
+            $a = Join-Path $data 'claude-code-sessions\devA\ws1'
+            $b = Join-Path $data 'claude-code-sessions\devB\ws2'
+            New-Item -ItemType Directory -Force -Path $b | Out-Null
+            New-Chat $a 'c1' | Out-Null
+            $tasks = '{"scheduledTasks":[{"id":"t1","displayName":"task t1","fireAt":' + ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 3 * 86400000) + ',"enabled":true,"filePath":"C:\\x\\SKILL.md","createdAt":1,"cwd":"C:\\work"}],"recordedSkips":{}}'
+            [System.IO.File]::WriteAllText((Join-Path $a 'scheduled-tasks.json'), $tasks)
+            $state = New-StateDir
+
+            & $script:engine -StateDirOverride $state -PackagesRootOverride $packages -LevelDbPathOverride (Join-Path $TestDrive 'no-leveldb-here') -ConfigPathOverride (Join-Path $TestDrive 'no-config-here.json') -AppStateOverride closed -Quiet -Confirm:$false
+
+            Join-Path $b 'local_c1.json' | Should -Exist
+            Join-Path $b 'scheduled-tasks.json' | Should -Exist
+            [System.IO.File]::ReadAllText((Join-Path $b 'scheduled-tasks.json')) | Should -Match '"t1"'
         }
     }
 }
