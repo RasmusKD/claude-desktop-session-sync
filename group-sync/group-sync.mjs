@@ -46,6 +46,8 @@ const SYNC_OWNER_KEY = 'ccd-sync-owner';
 const SYNC_PENDING_KEY = 'ccd-sync-pending:ccd/dframe-store';
 const SESSION_MARKER_KEY = 'rq-cache-confirmed-session-marker';
 const LOGOUT_KEY = /-logout-at$/;
+// Fields of a scope entry that list chats (keys of its assignments).
+const CHAT_SET_FIELDS = ['filedApart', 'filingStars'];
 const LEVELDB_BACKUPS_KEPT = 5;
 const CONFIG_BACKUPS_KEPT = 5;
 
@@ -254,6 +256,15 @@ export function mergeScopes(scopes, present, base, prefer, reconciled = {}) {
   const extras = {};
   for (const s of [...presentScopes].reverse()) {
     for (const [k, v] of Object.entries(cur[s])) if (!['groups', 'assignments', 'order'].includes(k)) extras[k] = v;
+  }
+  // Per-chat filing lists are sets of chat keys, so they merge per member like
+  // the assignments: taking one account's list whole drops the other's chats.
+  for (const field of CHAT_SET_FIELDS) {
+    const listOf = (e) => (e && Array.isArray(e[field]) ? e[field] : []);
+    if (!presentScopes.some((s) => Array.isArray(cur[s][field]))) continue;
+    const inBase = new Set(listOf(b));
+    extras[field] = uniq([...listOf(b), ...presentScopes.flatMap((s) => listOf(cur[s]))]).filter((key) => key in assignments
+      && !(inBase.has(key) && presentScopes.some((s) => !listOf(cur[s]).includes(key) && listOf(known[s]).includes(key))));
   }
   return { entry: { ...extras, groups, assignments, order }, changes };
 }

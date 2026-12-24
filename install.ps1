@@ -63,7 +63,7 @@ if ($needBackup -and @($backupRoots).Count -gt 0) {
             Get-ChildItem -Path $ClaudeLocalStorageDir -File | Where-Object { $_.Name -ne 'LOCK' } |
                 Copy-Item -Destination $dest -Force -ErrorAction Continue
         }
-        Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -ErrorAction Stop
+        New-BackupZip $stage $zip
         Write-Host "Pre-sync backup written: $zip" -ForegroundColor Green
         # The pristine first snapshot never rotates away.
         $original = Join-Path $SyncInstallDir 'backup-original.zip'

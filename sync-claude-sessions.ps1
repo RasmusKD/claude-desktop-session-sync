@@ -57,6 +57,7 @@ $ManifestMaxAgeDays = 7
 $StashRetentionDays = 30
 . "$PSScriptRoot\common.ps1"
 . "$PSScriptRoot\task-sync.ps1"
+Add-Type -AssemblyName System.Runtime.Serialization
 
 $packagesRoot = if ($PackagesRootOverride) { $PackagesRootOverride } else { Join-Path $env:LOCALAPPDATA 'Packages' }
 $roots = if ($RootsOverride) { @($RootsOverride | Where-Object { Test-Path $_ }) } else {
@@ -107,9 +108,27 @@ function Get-HealthRaw($path) {
         # Negative lookbehind: a chat TITLE containing the literal marker text is
         # JSON-escaped (\"), so requiring an unescaped quote kills that false hit.
         if ($raw -match '(?<!\\)"transcriptUnavailable"\s*:\s*true') { return 'damaged' }
-        if ($raw -match '(?<!\\)"cliSessionId"\s*:\s*"[^"]+"') { return 'healthy' }
+        if ($raw -notmatch '(?<!\\)"cliSessionId"\s*:\s*"[^"]+"') { return 'damaged' }
+        if (Test-CompleteJson $raw) { return 'healthy' }
+        # Cut short. Moments old: the app may still be writing it, so hands off.
+        # Older: what a crash left behind, and any complete copy beats it.
+        if ([System.IO.File]::GetLastWriteTimeUtc($path) -gt (Get-Date).ToUniversalTime().AddMinutes(-2)) { return 'unknown' }
         return 'damaged'
     } catch { return 'unknown' }
+}
+
+# The app falls back to a direct, non-atomic write when its rename is refused, so
+# a chat file can be cut mid-write with its cliSessionId already in place. The
+# streaming reader has no size limit (ConvertFrom-Json on 5.1 does).
+function Test-CompleteJson([string]$text) {
+    $reader = $null
+    try {
+        $reader = [System.Runtime.Serialization.Json.JsonReaderWriterFactory]::CreateJsonReader(
+            [System.Text.Encoding]::UTF8.GetBytes($text), [System.Xml.XmlDictionaryReaderQuotas]::Max)
+        while ($reader.Read()) { }
+        return $true
+    } catch [System.Xml.XmlException] { return $false }
+    finally { if ($reader) { $reader.Dispose() } }
 }
 
 function Get-NewestActivity($wsPath) {
@@ -339,10 +358,35 @@ $failedDeletes = @{}
 if (@($activeTargets).Count -ge 2 -and $sourceSet.Count -ge 1) {
 
     $byName = @{}
+    $namesIn = @{}
     foreach ($ws in $activeTargets) {
+        $namesIn[$ws.FullName] = @{}
         foreach ($f in Get-ChildItem -Path $ws.FullName -Filter 'local_*.json' -File -ErrorAction SilentlyContinue) {
             if (-not $byName.ContainsKey($f.Name)) { $byName[$f.Name] = @() }
             $byName[$f.Name] += $f
+            $namesIn[$ws.FullName][$f.Name] = $true
+        }
+    }
+
+    # ── Mass-loss guard ──────────────────────────────────────────────────────
+    # The freeze catches an account that is empty. An account whose list the app
+    # lost and which holds a new chat again before the next run is not empty, and
+    # every chat it lacks would read as a deletion. The app leaves a
+    # deleted_<id> file beside the chats for each one the user deletes, so when
+    # half or more of the synced chats are gone WITHOUT one, the account lost
+    # its list: only the marked chats count as deleted, the rest are seeded back.
+    function Test-DeletionMarker($wsPath, $name) {
+        Test-Path -LiteralPath (Join-Path $wsPath ('deleted_' + ($name -replace '^local_|\.json$', '')))
+    }
+    $lostList = @{}
+    foreach ($ws in $activeTargets) {
+        if (-not $sourceSet[$ws.FullName] -or $thawedNow.ContainsKey((Get-ScopeKey $ws))) { continue }
+        $gone = @(foreach ($n in $prevFull.Keys) { if ($byName.ContainsKey($n) -and -not $namesIn[$ws.FullName].ContainsKey($n)) { $n } })
+        if ($gone.Count -lt 2 -or $gone.Count * 2 -lt $prevFull.Count) { continue }
+        $unmarked = @($gone | Where-Object { -not (Test-DeletionMarker $ws.FullName $_) })
+        if ($unmarked.Count -ge 2 -and $unmarked.Count * 2 -ge $prevFull.Count) {
+            $lostList[$ws.FullName] = $true
+            Log "warning: workspace $(Get-ScopeKey $ws) lost $($unmarked.Count) of $($prevFull.Count) synced chats without the app recording a deletion; they are seeded back, not deleted elsewhere"
         }
     }
 
@@ -356,7 +400,8 @@ if (@($activeTargets).Count -ge 2 -and $sourceSet.Count -ge 1) {
         # A workspace that thawed THIS run is a seed target, not deletion evidence:
         # applying its pre-freeze clear-out retroactively would be the mass delete
         # the freeze exists to prevent.
-        $evidence = @($activeTargets | Where-Object { (-not $haverDirs[$_.FullName]) -and $sourceSet[$_.FullName] -and -not $thawedNow.ContainsKey((Get-ScopeKey $_)) })
+        $evidence = @($activeTargets | Where-Object { (-not $haverDirs[$_.FullName]) -and $sourceSet[$_.FullName] -and -not $thawedNow.ContainsKey((Get-ScopeKey $_)) -and
+            (-not $lostList[$_.FullName] -or (Test-DeletionMarker $_.FullName $name)) })
         if ($evidence.Count -lt 1) { continue }
         if (-not $PSCmdlet.ShouldProcess($name, 'propagate deletion')) { continue }
         try {

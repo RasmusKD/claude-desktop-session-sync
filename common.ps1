@@ -130,15 +130,34 @@ function Get-StaleInstallShadows([string]$PackagesRoot = (Join-Path $env:LOCALAP
     })
 }
 
-# The desktop app itself (not the Claude Code CLI, which shares the process
-# name and lives under claude-code\). A process whose path cannot be read is
-# treated as the app: an unreadable path must never unlock a Local Storage write.
+# Zips a staged backup. Not Compress-Archive: on Windows PowerShell 5.1 it opens
+# every file without sharing, so a virus scanner or the search indexer reading a
+# fresh staged copy fails the whole backup, and it leaves hidden files out.
+# A failed zip is removed, so a partial one never passes for a backup.
+function New-BackupZip([string]$Stage, [string]$Zip) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    try { [System.IO.Compression.ZipFile]::CreateFromDirectory($Stage, $Zip) }
+    catch {
+        Remove-Item -LiteralPath $Zip -Force -ErrorAction SilentlyContinue
+        throw
+    }
+}
+
+# The desktop app and the Claude Code CLI share the process name. The CLI is
+# recognized by where it is installed: the app's own copy (claude-code\), the
+# native installer (~\.local\), npm (@anthropic-ai\claude-code*\) and WinGet.
+# Everything else, an unreadable path included, counts as the app: a wrong
+# guess must delay a Local Storage write, never unlock one.
+function Test-ClaudeAppPath([string]$Path) {
+    if (-not $Path) { return $true }
+    return $Path -notmatch '\\claude-code(-win32-\w+)?\\|\\\.local\\(bin|share\\claude)\\|\\WinGet\\Packages\\Anthropic\.ClaudeCode_'
+}
+
 function Test-ClaudeAppRunning {
     foreach ($p in @(Get-Process -Name 'Claude' -ErrorAction SilentlyContinue)) {
         $path = $null
         try { $path = $p.Path } catch { }
-        if (-not $path) { return $true }
-        if ($path -notmatch '\\claude-code\\') { return $true }
+        if (Test-ClaudeAppPath $path) { return $true }
     }
     return $false
 }

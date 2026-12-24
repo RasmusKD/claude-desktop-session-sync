@@ -169,6 +169,19 @@ Describe 'health rules' {
         Invoke-Sync $root $state
         Get-Content (Join-Path $root 'devB/ws2/local_ttt.json') -Raw | Should -Match 'bug'
     }
+
+    It 'never lets a newer half-written copy beat an older complete one' {
+        $root = New-Fixture @('devA/ws1', 'devB/ws2'); $state = New-StateDir
+        New-Chat (Join-Path $root 'devA/ws1') 'torn' -AgeMinutes 60 | Out-Null
+        $torn = Join-Path $root 'devB/ws2/local_torn.json'
+        Set-Content -Path $torn -Value '{"sessionId":"torn","cliSessionId":"cli-torn","title":"cut o' -NoNewline   # newer, cut mid-write
+        Invoke-Sync $root $state
+        Get-Content (Join-Path $root 'devA/ws1/local_torn.json') -Raw | Should -Match '"title":"t"\}$'
+        Get-Content $torn -Raw | Should -Match 'cut o$'                       # seconds old: the app may still be writing
+        (Get-Item $torn).LastWriteTime = (Get-Date).AddMinutes(-10)
+        Invoke-Sync $root $state
+        Get-Content $torn -Raw | Should -Match '"title":"t"\}$'                                                   # healed
+    }
 }
 
 Describe 'device guards' {
@@ -269,6 +282,35 @@ Describe 'deletion propagation' {
         Remove-Item (Join-Path $root 'devA/ws1/local_del2.json')
         Invoke-Sync $root $state -WhatIf
         Join-Path $root 'devB/ws2/local_del2.json' | Should -Exist
+    }
+
+    It 'does not read a wiped account that already holds a new chat as a mass deletion' {
+        $root = New-Fixture @('devA/ws1', 'devB/ws2'); $state = New-StateDir
+        1..4 | ForEach-Object { New-Chat (Join-Path $root 'devA/ws1') "m$_" | Out-Null }
+        Invoke-Sync $root $state; Invoke-Sync $root $state
+        # The app lost its list and the user started a chat, all between two runs.
+        Get-ChildItem (Join-Path $root 'devB/ws2') -Filter 'local_*.json' | Remove-Item
+        New-Chat (Join-Path $root 'devB/ws2') 'fresh' | Out-Null
+        Invoke-Sync $root $state
+        @(Get-ChildItem (Join-Path $root 'devA/ws1') -Filter 'local_m*.json').Count | Should -Be 4
+        @(Get-ChildItem (Join-Path $root 'devB/ws2') -Filter 'local_m*.json').Count | Should -Be 4   # reseeded
+        Join-Path $root 'devA/ws1/local_fresh.json' | Should -Exist
+        Get-Content (Join-Path $state 'sync-log.txt') -Raw | Should -Match 'lost 4 of 4 synced chats'
+    }
+
+    It 'still propagates a bulk deletion the app recorded with its own deleted_ markers' {
+        $root = New-Fixture @('devA/ws1', 'devB/ws2'); $state = New-StateDir
+        1..4 | ForEach-Object { New-Chat (Join-Path $root 'devA/ws1') "m$_" | Out-Null }
+        New-Chat (Join-Path $root 'devA/ws1') 'keep' | Out-Null
+        Invoke-Sync $root $state
+        1..4 | ForEach-Object {
+            Remove-Item (Join-Path $root "devB/ws2/local_m$_.json")
+            Set-Content (Join-Path $root "devB/ws2/deleted_m$_") -Value '1798000000000' -NoNewline
+        }
+        Invoke-Sync $root $state
+        @(Get-ChildItem (Join-Path $root 'devA/ws1') -Filter 'local_m*.json').Count | Should -Be 0
+        Join-Path $root 'devA/ws1/local_keep.json' | Should -Exist
+        @(Get-ChildItem (Join-Path $state 'deleted') -File).Count | Should -Be 4
     }
 }
 
@@ -504,6 +546,25 @@ Describe 'sidebar groups (Local Storage merge)' -Skip:$script:noNode {
         Get-Heartbeat $state | Should -Match 'groups off, tasks '
         Join-Path $root 'devB/ws2/local_aaa.json' | Should -Exist
         @((Get-ScopeFromStore $ldb 'devB/ws2').groups).Count | Should -Be 0
+    }
+
+    It 'keeps the per-chat filing lists of every account, not only those of the account shown last' {
+        $root = New-Fixture @('devA/ws1', 'devB/ws2'); $state = New-StateDir
+        New-Chat (Join-Path $root 'devA/ws1') 'aaa' | Out-Null
+        $g = @(@{ id = 'cg-1'; name = 'one' })
+        $a = New-ScopeEntry $g @{ 'code:local_a' = 'cg-1' } @{ 'cg-1' = @('code:local_a') }; $a.filedApart = @('code:local_a')
+        $b = New-ScopeEntry $g @{ 'code:local_b' = 'cg-1' } @{ 'cg-1' = @('code:local_b') }; $b.filedApart = @('code:local_b')
+        $ldb = New-LevelDb @{ 'devA/ws1' = $a; 'devB/ws2' = $b } -LastScope 'devB/ws2'
+        Invoke-Sync $root $state -LevelDb $ldb
+        foreach ($scope in 'devA/ws1', 'devB/ws2') {
+            @((Get-ScopeFromStore $ldb $scope).filedApart) | Sort-Object | Should -Be @('code:local_a', 'code:local_b')
+        }
+        # Un-filing a chat in one account is an edit like any other and reaches the other.
+        $gone = New-ScopeEntry $g @{ 'code:local_a' = 'cg-1'; 'code:local_b' = 'cg-1' } @{ 'cg-1' = @('code:local_b', 'code:local_a') }; $gone.filedApart = @('code:local_b')
+        $kept = New-ScopeEntry $g @{ 'code:local_a' = 'cg-1'; 'code:local_b' = 'cg-1' } @{ 'cg-1' = @('code:local_b', 'code:local_a') }; $kept.filedApart = @('code:local_a', 'code:local_b')
+        $ldb2 = New-LevelDb @{ 'devA/ws1' = $gone; 'devB/ws2' = $kept } -LastScope 'devB/ws2'
+        Invoke-Sync $root $state -LevelDb $ldb2
+        foreach ($scope in 'devA/ws1', 'devB/ws2') { @((Get-ScopeFromStore $ldb2 $scope).filedApart) | Should -Be @('code:local_b') }
     }
 }
 
@@ -1065,5 +1126,35 @@ Describe 'scheduled tasks (three-way merge of scheduled-tasks.json)' {
         $text = "{`n  `"scheduledTasks`": [`n    {`n      `"id`": `"x`",`n      `"displayName`": `"n" + [char]0xE6 + "vn \`"q\`"`",`n      `"fireAt`": 1790928000000,`n      `"enabled`": true,`n      `"lastRunAt`": `"2026-09-29T20:00:00.000Z`"`n    }`n  ],`n  `"recordedSkips`": {}`n}"
         ConvertTo-TaskJson (ConvertFrom-TaskJson $text) | Should -BeExactly $text
         (ConvertFrom-TaskJson $text)['scheduledTasks'][0]['lastRunAt'] | Should -BeOfType [string]
+    }
+}
+
+Describe 'install and process helpers (common.ps1)' {
+    BeforeAll { . (Join-Path $script:repo 'common.ps1') }
+
+    It 'writes the backup zip while another program reads a staged file, hidden files included, and it restores' {
+        $stage = Join-Path $TestDrive 'zip-stage'
+        $ws = Join-Path $stage 'root1/devA/ws1'
+        New-Item -ItemType Directory -Force -Path (Join-Path $ws 'empty') | Out-Null
+        New-Chat $ws 'z1' | Out-Null
+        New-Chat $ws 'z2' | Out-Null
+        (Get-Item (Join-Path $ws 'local_z2.json')).Attributes = 'Hidden'
+        $zip = Join-Path $TestDrive 'backup-test.zip'
+        $reader = [System.IO.File]::Open((Join-Path $ws 'local_z1.json'), 'Open', 'Read', 'ReadWrite')
+        try { New-BackupZip $stage $zip } finally { $reader.Dispose() }
+        $out = Join-Path $TestDrive 'zip-out'
+        Expand-Archive -LiteralPath $zip -DestinationPath $out
+        Get-Content (Join-Path $out 'root1/devA/ws1/local_z1.json') -Raw | Should -Match 'cli-z1'
+        Join-Path $out 'root1/devA/ws1/local_z2.json' | Should -Exist
+        Join-Path $out 'root1/devA/ws1/empty' | Should -Exist
+    }
+
+    It 'tells the desktop app from a Claude Code CLI installed on its own' {
+        foreach ($app in 'C:\Program Files\WindowsApps\Claude_19.1.0.0_x64__pzs8sxrjxfjjc\app\Claude.exe', 'C:\Users\x\AppData\Local\AnthropicClaude\app-1.0\claude.exe', 'D:\somewhere\claude.exe', '') {
+            Test-ClaudeAppPath $app | Should -BeTrue -Because "'$app' must count as the app"
+        }
+        foreach ($cli in 'C:\Users\x\AppData\Roaming\Claude\claude-code\2.1.355\abc\claude.exe', 'C:\Users\x\.local\bin\claude.exe', 'C:\Users\x\.local\share\claude\versions\2.1.358\claude.exe', 'C:\Users\x\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code-win32-x64\claude.exe', 'C:\Users\x\AppData\Local\Microsoft\WinGet\Packages\Anthropic.ClaudeCode_Microsoft.Winget.Source_8wekyb3d8bbwe\claude.exe') {
+            Test-ClaudeAppPath $cli | Should -BeFalse -Because "'$cli' is the CLI"
+        }
     }
 }
