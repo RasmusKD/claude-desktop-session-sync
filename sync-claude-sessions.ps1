@@ -52,7 +52,7 @@ param(
     [string]$AppStateOverride = '' # unsupported test hook: pretend the app is running or closed
 )
 $ErrorActionPreference = 'Continue'
-$ToolVersion = '0.8.1'
+$ToolVersion = '0.9.0'
 $ManifestMaxAgeDays = 7
 $StashRetentionDays = 30
 . "$PSScriptRoot\common.ps1"
