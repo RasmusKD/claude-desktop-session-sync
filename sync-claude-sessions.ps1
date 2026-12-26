@@ -88,7 +88,7 @@ $groupsBaseF = Join-Path $stateDir 'groups-base.json'
 $tasksBaseF  = Join-Path $stateDir 'tasks-base.json'
 
 function Log($msg) {
-    $line = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')  $msg"
+    $line = "$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture))  $msg"
     Add-Content -Path $logF -Value $line -ErrorAction SilentlyContinue
     if (-not $Quiet) { Write-Host $line }
 }

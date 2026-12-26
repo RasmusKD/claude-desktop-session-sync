@@ -154,14 +154,11 @@ Register-ScheduledTask -TaskName $SyncTaskName -TaskPath $SyncTaskPath -Action $
 Write-Host "Scheduled task '$SyncTaskPath$SyncTaskName' registered (every 5 min + at logon, battery-safe)." -ForegroundColor Green
 
 # ── Verify by evidence, not exit codes: the first run must leave a heartbeat ─
+$started = Get-Date
 Start-ScheduledTask -TaskName $SyncTaskName -TaskPath $SyncTaskPath
-Start-Sleep 6
-$lastLine = Get-Content $SyncLogFile -Tail 1 -ErrorAction SilentlyContinue
-$fresh = $false
-if ($lastLine -match '^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})') {
-    $fresh = ([datetime]::ParseExact($Matches[1], 'yyyy-MM-dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture) -gt (Get-Date).AddMinutes(-2))
-}
-if ($fresh) {
+Write-Host 'Waiting for the first sync (a long chat list takes a minute or so)...'
+$lastLine = Wait-SyncHeartbeat $SyncLogFile $started 180
+if ($lastLine) {
     Write-Host 'First sync ran and wrote its heartbeat:' -ForegroundColor Green
     Write-Host "  $lastLine"
     Write-Host 'Restart the Claude desktop app after switching accounts to see the shared list. Sidebar groups merge on the first run after the app is closed.'

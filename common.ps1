@@ -143,6 +143,22 @@ function New-BackupZip([string]$Stage, [string]$Zip) {
     }
 }
 
+# The first heartbeat written at or after $Since, or nothing when none arrives in
+# time. A first run over a long chat list takes far longer than a few seconds.
+function Wait-SyncHeartbeat([string]$LogFile, [datetime]$Since, [int]$TimeoutSeconds) {
+    $floor = $Since.AddSeconds(-1)   # the log holds whole seconds
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ($true) {
+        foreach ($line in @(Get-Content -LiteralPath $LogFile -Tail 20 -ErrorAction SilentlyContinue)) {
+            if ($line -notmatch '^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})  v\S+ run: ') { continue }
+            $at = [datetime]::ParseExact($Matches[1], 'yyyy-MM-dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture)
+            if ($at -ge $floor) { return $line }
+        }
+        if ((Get-Date) -ge $deadline) { return }
+        Start-Sleep -Milliseconds 500
+    }
+}
+
 # The desktop app and the Claude Code CLI share the process name. The CLI is
 # recognized by where it is installed: the app's own copy (claude-code\), the
 # native installer (~\.local\), npm (@anthropic-ai\claude-code*\) and WinGet.

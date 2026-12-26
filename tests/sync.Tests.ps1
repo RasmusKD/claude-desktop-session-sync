@@ -1130,6 +1130,23 @@ Describe 'scheduled tasks (three-way merge of scheduled-tasks.json)' {
 }
 
 Describe 'install and process helpers (common.ps1)' {
+    It 'waits for the heartbeat of the run it started, not for an older one' {
+        $log = Join-Path (New-StateDir) 'sync-log.txt'
+        $since = Get-Date
+        $old = "$($since.AddSeconds(-40).ToString('yyyy-MM-dd HH:mm:ss', [cultureinfo]::InvariantCulture))  v0.0.1 run: old"
+        Set-Content $log $old
+        Wait-SyncHeartbeat $log $since 1 | Should -BeNullOrEmpty
+        # The run takes longer than the first look, and logs other lines first.
+        $job = Start-Job -ArgumentList $log -ScriptBlock {
+            param($log)
+            Start-Sleep 2
+            $at = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss', [cultureinfo]::InvariantCulture)
+            Add-Content $log @("$at  tasks merged into 3 scope(s)", "$at  v0.0.2 run: new")
+        }
+        try { Wait-SyncHeartbeat $log $since 60 | Should -BeLike '*v0.0.2 run: new' }
+        finally { $job | Remove-Job -Force }
+    }
+
     BeforeAll { . (Join-Path $script:repo 'common.ps1') }
 
     It 'writes the backup zip while another program reads a staged file, hidden files included, and it restores' {
